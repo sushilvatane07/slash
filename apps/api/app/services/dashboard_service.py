@@ -1,0 +1,756 @@
+from datetime import UTC, datetime
+from decimal import Decimal
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.models.analytics import VideoMetricSnapshot
+from app.models.campaigns import Campaign, CampaignApplication, CampaignMember
+from app.models.enums import (
+    AbuseReportStatus,
+    AgencyVerificationStatus,
+    ApplicationStatus,
+    CampaignMemberStatus,
+    CampaignStatus,
+    MetricVerificationStatus,
+    OutboxStatus,
+    SubmissionStatus,
+    UserStatus,
+)
+from app.models.identity import Organization, User
+from app.models.platform import AbuseReport, OutboxEvent
+from app.models.submissions import VideoSubmission
+
+
+def _metric(
+    *,
+    key: str,
+    label: str,
+    value: float | None,
+    calculation: str,
+    data_source: str,
+    period: str = "all_time",
+    freshness: datetime | None = None,
+    unavailable_reason: str | None = None,
+) -> dict:
+    ts = (freshness or datetime.now(UTC)).isoformat()
+    return {
+        "key": key,
+        "label": label,
+        "value": value,
+        "calculation": calculation,
+        "data_source": data_source,
+        "period": period,
+        "freshness": ts,
+        "status": "ok" if value is not None else "unavailable",
+        "unavailable_reason": unavailable_reason,
+    }
+
+
+def _latest_approved_views(
+    db: Session,
+    *,
+    submission_ids: list[UUID],
+) -> tuple[float | None, int, datetime | None]:
+    """Compute total views using ONLY the latest valid snapshot per approved video.
+
+    Never sums historical snapshots and never coerces missing observations to zero.
+    Returns (total_views_or_none, tracked_video_count, freshest_timestamp_or_none).
+    """
+    if not submission_ids:
+        return None, 0, None
+
+    latest_per_sub: dict[UUID, VideoMetricSnapshot] = {}
+    rows = db.scalars(
+        select(VideoMetricSnapshot)
+        .where(
+            VideoMetricSnapshot.submission_id.in_(submission_ids),
+            VideoMetricSnapshot.metric_name == "views",
+            VideoMetricSnapshot.metric_value.is_not(None),
+            VideoMetricSnapshot.verification_status.in_(
+                (
+                    MetricVerificationStatus.API_VERIFIED.value,
+                    MetricVerificationStatus.ADMIN_VERIFIED.value,
+                )
+            ),
+        )
+        .order_by(VideoMetricSnapshot.captured_at.desc())
+    ).all()
+
+    for snap in rows:
+        if snap.submission_id not in latest_per_sub:
+            latest_per_sub[snap.submission_id] = snap
+
+    if not latest_per_sub:
+        return None, 0, None
+
+    total = sum(
+        (Decimal(str(s.metric_value)) for s in latest_per_sub.values() if s.metric_value is not None),
+        start=Decimal(0),
+    )
+    freshest = max(s.captured_at for s in latest_per_sub.values())
+    return float(total), len(latest_per_sub), freshest
+
+
+def get_agency_dashboard(db: Session, *, organization_ids: tuple[UUID, ...]) -> dict:
+    now = datetime.now(UTC)
+    if not organization_ids:
+        return {"metrics": [], "generated_at": now.isoformat(), "organization_scoped": True}
+
+    active_campaigns = (
+        db.scalar(
+            select(func.count())
+            .select_from(Campaign)
+            .where(
+                Campaign.organization_id.in_(organization_ids),
+                Campaign.status.in_((CampaignStatus.PUBLISHED.value, CampaignStatus.ACTIVE.value)),
+            )
+        )
+        or 0
+    )
+    draft_campaigns = (
+        db.scalar(
+            select(func.count())
+            .select_from(Campaign)
+            .where(
+                Campaign.organization_id.in_(organization_ids),
+                Campaign.status == CampaignStatus.DRAFT.value,
+            )
+        )
+        or 0
+    )
+    total_apps = (
+        db.scalar(
+            select(func.count())
+            .select_from(CampaignApplication)
+            .where(CampaignApplication.organization_id.in_(organization_ids))
+        )
+        or 0
+    )
+    pending_apps = (
+        db.scalar(
+            select(func.count())
+            .select_from(CampaignApplication)
+            .where(
+                CampaignApplication.organization_id.in_(organization_ids),
+                CampaignApplication.status == ApplicationStatus.PENDING.value,
+            )
+        )
+        or 0
+    )
+    accepted_creators = (
+        db.scalar(
+            select(func.count())
+            .select_from(CampaignMember)
+            .where(CampaignMember.organization_id.in_(organization_ids))
+        )
+        or 0
+    )
+    awaiting_review = (
+        db.scalar(
+            select(func.count())
+            .select_from(VideoSubmission)
+            .where(
+                VideoSubmission.organization_id.in_(organization_ids),
+                VideoSubmission.status.in_(
+                    (SubmissionStatus.SUBMITTED.value, SubmissionStatus.UNDER_REVIEW.value)
+                ),
+            )
+        )
+        or 0
+    )
+    total_submissions = (
+        db.scalar(
+            select(func.count())
+            .select_from(VideoSubmission)
+            .where(VideoSubmission.organization_id.in_(organization_ids))
+        )
+        or 0
+    )
+    rejected_submissions = (
+        db.scalar(
+            select(func.count())
+            .select_from(VideoSubmission)
+            .where(
+                VideoSubmission.organization_id.in_(organization_ids),
+                VideoSubmission.status == SubmissionStatus.REJECTED.value,
+            )
+        )
+        or 0
+    )
+    approved_ids = list(
+        db.scalars(
+            select(VideoSubmission.id).where(
+                VideoSubmission.organization_id.in_(organization_ids),
+                VideoSubmission.status == SubmissionStatus.APPROVED.value,
+            )
+        ).all()
+    )
+    latest_views, tracked_videos, views_freshness = _latest_approved_views(
+        db, submission_ids=approved_ids
+    )
+    avg_views = (
+        round(latest_views / tracked_videos, 1)
+        if latest_views is not None and tracked_videos > 0
+        else None
+    )
+    decided_subs = len(approved_ids) + rejected_submissions
+    approval_rate = (
+        round((len(approved_ids) / decided_subs) * 100.0, 1) if decided_subs > 0 else None
+    )
+
+    org_row = db.scalar(select(Organization).where(Organization.id.in_(organization_ids)))
+    pending_apps_rows = db.execute(
+        select(CampaignApplication, Campaign.title)
+        .join(Campaign, Campaign.id == CampaignApplication.campaign_id)
+        .where(
+            CampaignApplication.organization_id.in_(organization_ids),
+            CampaignApplication.status == ApplicationStatus.PENDING.value,
+        )
+        .order_by(CampaignApplication.applied_at.asc())
+        .limit(5)
+    ).all()
+    pending_subs_rows = db.execute(
+        select(VideoSubmission, Campaign.title)
+        .join(Campaign, Campaign.id == VideoSubmission.campaign_id)
+        .where(
+            VideoSubmission.organization_id.in_(organization_ids),
+            VideoSubmission.status.in_(
+                (SubmissionStatus.SUBMITTED.value, SubmissionStatus.UNDER_REVIEW.value)
+            ),
+        )
+        .order_by(VideoSubmission.submitted_at.asc())
+        .limit(5)
+    ).all()
+    org_campaigns = db.scalars(
+        select(Campaign)
+        .where(Campaign.organization_id.in_(organization_ids))
+        .order_by(Campaign.updated_at.desc())
+        .limit(8)
+    ).all()
+    campaign_overview: list[dict] = []
+    for c in org_campaigns:
+        c_apps = (
+            db.scalar(
+                select(func.count())
+                .select_from(CampaignApplication)
+                .where(CampaignApplication.campaign_id == c.id)
+            )
+            or 0
+        )
+        c_accepted = (
+            db.scalar(
+                select(func.count())
+                .select_from(CampaignMember)
+                .where(CampaignMember.campaign_id == c.id)
+            )
+            or 0
+        )
+        c_approved_ids = list(
+            db.scalars(
+                select(VideoSubmission.id).where(
+                    VideoSubmission.campaign_id == c.id,
+                    VideoSubmission.status == SubmissionStatus.APPROVED.value,
+                )
+            ).all()
+        )
+        c_views, _, _ = _latest_approved_views(db, submission_ids=c_approved_ids)
+        campaign_overview.append(
+            {
+                "id": str(c.id),
+                "title": c.title,
+                "platform": c.platform,
+                "status": c.status,
+                "applications": c_apps,
+                "accepted_creators": c_accepted,
+                "max_creator_slots": c.max_creator_slots,
+                "approved_submissions": len(c_approved_ids),
+                "current_views": c_views,
+            }
+        )
+
+    return {
+        "generated_at": now.isoformat(),
+        "organization_scoped": True,
+        "verification_status": org_row.verification_status if org_row else "unsubmitted",
+        "metrics": [
+            _metric(
+                key="active_campaigns",
+                label="Active campaigns",
+                value=active_campaigns,
+                calculation="Count of campaigns in published or active status for this organization.",
+                data_source="Campaign records",
+                freshness=now,
+            ),
+            _metric(
+                key="draft_campaigns",
+                label="Draft campaigns",
+                value=draft_campaigns,
+                calculation="Count of campaigns in draft status for this organization.",
+                data_source="Campaign records",
+                freshness=now,
+            ),
+            _metric(
+                key="total_applications",
+                label="Total applications",
+                value=total_apps,
+                calculation="Count of all applications submitted to this organization's campaigns.",
+                data_source="Application records",
+                freshness=now,
+            ),
+            _metric(
+                key="pending_applications",
+                label="Pending applications",
+                value=pending_apps,
+                calculation="Count of applications currently awaiting review decision.",
+                data_source="Application records",
+                freshness=now,
+            ),
+            _metric(
+                key="accepted_creators",
+                label="Accepted creators",
+                value=accepted_creators,
+                calculation="Count of accepted campaign participations.",
+                data_source="Participation records",
+                freshness=now,
+            ),
+            _metric(
+                key="total_submissions",
+                label="Total submissions",
+                value=total_submissions,
+                calculation="Count of all video submissions received across this organization's campaigns.",
+                data_source="Submission records",
+                freshness=now,
+            ),
+            _metric(
+                key="submissions_awaiting_review",
+                label="Submissions awaiting review",
+                value=awaiting_review,
+                calculation="Count of submissions in submitted or under_review status.",
+                data_source="Submission records",
+                freshness=now,
+            ),
+            _metric(
+                key="approved_submissions",
+                label="Approved submissions",
+                value=len(approved_ids),
+                calculation="Count of submissions with status approved.",
+                data_source="Submission records",
+                freshness=now,
+            ),
+            _metric(
+                key="approved_video_views",
+                label="Total current views",
+                value=latest_views,
+                calculation="Sum of latest valid api_verified or admin_verified views snapshot per approved video.",
+                data_source="Verified API snapshots",
+                freshness=views_freshness or now,
+                unavailable_reason=None
+                if latest_views is not None
+                else "No verified social API metric snapshots recorded yet.",
+            ),
+            _metric(
+                key="avg_views_per_video",
+                label="Avg views per video",
+                value=avg_views,
+                calculation="Total current views divided by approved videos with verified snapshots.",
+                data_source="Verified API snapshots",
+                freshness=views_freshness or now,
+                unavailable_reason=None
+                if avg_views is not None
+                else "Requires at least one approved video with verified view snapshots.",
+            ),
+            _metric(
+                key="submission_approval_rate_pct",
+                label="Approval rate (%)",
+                value=approval_rate,
+                calculation="(approved / (approved + rejected)) * 100 for reviewed submissions.",
+                data_source="Submission records",
+                freshness=now,
+                unavailable_reason=None
+                if approval_rate is not None
+                else "No approved or rejected submissions recorded yet.",
+            ),
+        ],
+        "pending_applications_queue": [
+            {
+                "id": str(a.id),
+                "campaign_title": title,
+                "applied_at": a.applied_at.isoformat(),
+            }
+            for a, title in pending_apps_rows
+        ],
+        "pending_submissions_queue": [
+            {
+                "id": str(s.id),
+                "campaign_title": title,
+                "platform": s.platform,
+                "current_version_number": s.current_version_number,
+                "status": s.status,
+                "submitted_at": s.submitted_at.isoformat(),
+            }
+            for s, title in pending_subs_rows
+        ],
+        "campaign_overview": campaign_overview,
+    }
+
+
+def get_creator_dashboard(db: Session, *, creator_user_id: UUID) -> dict:
+    now = datetime.now(UTC)
+    total_apps = (
+        db.scalar(
+            select(func.count())
+            .select_from(CampaignApplication)
+            .where(CampaignApplication.creator_user_id == creator_user_id)
+        )
+        or 0
+    )
+    pending_apps = (
+        db.scalar(
+            select(func.count())
+            .select_from(CampaignApplication)
+            .where(
+                CampaignApplication.creator_user_id == creator_user_id,
+                CampaignApplication.status == ApplicationStatus.PENDING.value,
+            )
+        )
+        or 0
+    )
+    accepted_campaigns = (
+        db.scalar(
+            select(func.count())
+            .select_from(CampaignMember)
+            .where(CampaignMember.creator_user_id == creator_user_id)
+        )
+        or 0
+    )
+    active_participation = (
+        db.scalar(
+            select(func.count())
+            .select_from(CampaignMember)
+            .where(
+                CampaignMember.creator_user_id == creator_user_id,
+                CampaignMember.status == CampaignMemberStatus.ACTIVE.value,
+            )
+        )
+        or 0
+    )
+    awaiting_review = (
+        db.scalar(
+            select(func.count())
+            .select_from(VideoSubmission)
+            .where(
+                VideoSubmission.creator_user_id == creator_user_id,
+                VideoSubmission.status.in_(
+                    (SubmissionStatus.SUBMITTED.value, SubmissionStatus.UNDER_REVIEW.value)
+                ),
+            )
+        )
+        or 0
+    )
+    revision_requests = (
+        db.scalar(
+            select(func.count())
+            .select_from(VideoSubmission)
+            .where(
+                VideoSubmission.creator_user_id == creator_user_id,
+                VideoSubmission.status == SubmissionStatus.CHANGES_REQUESTED.value,
+            )
+        )
+        or 0
+    )
+    rejected_apps = (
+        db.scalar(
+            select(func.count())
+            .select_from(CampaignApplication)
+            .where(
+                CampaignApplication.creator_user_id == creator_user_id,
+                CampaignApplication.status == ApplicationStatus.REJECTED.value,
+            )
+        )
+        or 0
+    )
+    total_submissions = (
+        db.scalar(
+            select(func.count())
+            .select_from(VideoSubmission)
+            .where(VideoSubmission.creator_user_id == creator_user_id)
+        )
+        or 0
+    )
+    approved_ids = list(
+        db.scalars(
+            select(VideoSubmission.id).where(
+                VideoSubmission.creator_user_id == creator_user_id,
+                VideoSubmission.status == SubmissionStatus.APPROVED.value,
+            )
+        ).all()
+    )
+    latest_views, _, views_freshness = _latest_approved_views(db, submission_ids=approved_ids)
+
+    decided_apps = accepted_campaigns + rejected_apps
+    acceptance_rate = (
+        round((accepted_campaigns / decided_apps) * 100.0, 1) if decided_apps > 0 else None
+    )
+
+    revision_rows = db.execute(
+        select(VideoSubmission, Campaign.title)
+        .join(Campaign, Campaign.id == VideoSubmission.campaign_id)
+        .where(
+            VideoSubmission.creator_user_id == creator_user_id,
+            VideoSubmission.status == SubmissionStatus.CHANGES_REQUESTED.value,
+        )
+        .order_by(VideoSubmission.updated_at.desc())
+        .limit(5)
+    ).all()
+    recent_sub_rows = db.execute(
+        select(VideoSubmission, Campaign.title)
+        .join(Campaign, Campaign.id == VideoSubmission.campaign_id)
+        .where(VideoSubmission.creator_user_id == creator_user_id)
+        .order_by(VideoSubmission.updated_at.desc())
+        .limit(5)
+    ).all()
+
+    return {
+        "generated_at": now.isoformat(),
+        "payments_notice": (
+            "SLASH does not process payments or escrow in version 1. "
+            "Estimated view-based value requires verified API view snapshots and an explicit campaign CPM rate."
+        ),
+        "metrics": [
+            _metric(
+                key="approved_video_views",
+                label="Total current views",
+                value=latest_views,
+                calculation="Sum of latest valid api_verified or admin_verified views snapshot per approved video.",
+                data_source="Verified API snapshots",
+                freshness=views_freshness or now,
+                unavailable_reason=None
+                if latest_views is not None
+                else "No authorized social API metrics available yet.",
+            ),
+            _metric(
+                key="estimated_view_earnings",
+                label="Estimated earnings (views)",
+                value=None,
+                calculation="Calculated as (verified_views / 1000) * campaign_cpm_rate when configured.",
+                data_source="Campaign terms and API snapshots",
+                freshness=views_freshness or now,
+                unavailable_reason=(
+                    "Requires verified view snapshots and a campaign CPM rate. "
+                    "Payments are handled outside SLASH in version 1."
+                ),
+            ),
+            _metric(
+                key="total_submissions",
+                label="Total submissions",
+                value=total_submissions,
+                calculation="Count of all video URL submissions created by this creator.",
+                data_source="Submission records",
+                freshness=now,
+            ),
+            _metric(
+                key="approved_submissions",
+                label="Approved submissions",
+                value=len(approved_ids),
+                calculation="Count of approved video submissions by this creator.",
+                data_source="Submission records",
+                freshness=now,
+            ),
+            _metric(
+                key="active_participation",
+                label="Active campaigns",
+                value=active_participation,
+                calculation="Count of active campaign participations.",
+                data_source="Participation records",
+                freshness=now,
+            ),
+            _metric(
+                key="revision_requests",
+                label="Revision requests",
+                value=revision_requests,
+                calculation="Count of submissions requiring updated video URL resubmission.",
+                data_source="Submission records",
+                freshness=now,
+            ),
+            _metric(
+                key="submissions_awaiting_review",
+                label="Submissions awaiting review",
+                value=awaiting_review,
+                calculation="Count of submissions in submitted or under_review status.",
+                data_source="Submission records",
+                freshness=now,
+            ),
+            _metric(
+                key="applications_submitted",
+                label="Applications submitted",
+                value=total_apps,
+                calculation="Count of all campaign applications submitted by this creator.",
+                data_source="Application records",
+                freshness=now,
+            ),
+            _metric(
+                key="pending_applications",
+                label="Pending applications",
+                value=pending_apps,
+                calculation="Count of applications currently pending agency decision.",
+                data_source="Application records",
+                freshness=now,
+            ),
+            _metric(
+                key="accepted_campaigns",
+                label="Accepted campaigns",
+                value=accepted_campaigns,
+                calculation="Count of accepted campaign participations.",
+                data_source="Participation records",
+                freshness=now,
+            ),
+            _metric(
+                key="acceptance_rate_pct",
+                label="Acceptance rate (%)",
+                value=acceptance_rate,
+                calculation="(accepted / (accepted + rejected)) * 100 for decided applications.",
+                data_source="Application records",
+                freshness=now,
+                unavailable_reason=None
+                if acceptance_rate is not None
+                else "No accepted or rejected applications recorded yet.",
+            ),
+        ],
+        "action_required_revisions": [
+            {
+                "id": str(s.id),
+                "campaign_title": title,
+                "platform": s.platform,
+                "current_version_number": s.current_version_number,
+                "updated_at": s.updated_at.isoformat(),
+            }
+            for s, title in revision_rows
+        ],
+        "recent_submissions": [
+            {
+                "id": str(s.id),
+                "campaign_title": title,
+                "platform": s.platform,
+                "current_version_number": s.current_version_number,
+                "status": s.status,
+                "updated_at": s.updated_at.isoformat(),
+            }
+            for s, title in recent_sub_rows
+        ],
+    }
+
+
+def get_admin_dashboard(db: Session) -> dict:
+    settings = get_settings()
+    now = datetime.now(UTC)
+    pending_agencies = (
+        db.scalar(
+            select(func.count())
+            .select_from(Organization)
+            .where(Organization.verification_status == AgencyVerificationStatus.PENDING.value)
+        )
+        or 0
+    )
+    active_users = (
+        db.scalar(
+            select(func.count())
+            .select_from(User)
+            .where(User.status == UserStatus.ACTIVE.value)
+        )
+        or 0
+    )
+    disabled_users = (
+        db.scalar(
+            select(func.count())
+            .select_from(User)
+            .where(User.status == UserStatus.DISABLED.value)
+        )
+        or 0
+    )
+    open_reports = (
+        db.scalar(
+            select(func.count())
+            .select_from(AbuseReport)
+            .where(AbuseReport.status == AbuseReportStatus.OPEN.value)
+        )
+        or 0
+    )
+    pending_outbox = (
+        db.scalar(
+            select(func.count())
+            .select_from(OutboxEvent)
+            .where(OutboxEvent.status == OutboxStatus.PENDING.value)
+        )
+        or 0
+    )
+    failed_outbox = (
+        db.scalar(
+            select(func.count())
+            .select_from(OutboxEvent)
+            .where(OutboxEvent.status == OutboxStatus.FAILED.value)
+        )
+        or 0
+    )
+    return {
+        "generated_at": now.isoformat(),
+        "metrics": [
+            _metric(
+                key="agency_verification_queue",
+                label="Agencies pending verification",
+                value=pending_agencies,
+                calculation="Count of organizations with verification_status = pending.",
+                data_source="postgresql.organizations",
+                freshness=now,
+            ),
+            _metric(
+                key="active_users",
+                label="Active accounts",
+                value=active_users,
+                calculation="Count of users with status = active.",
+                data_source="postgresql.users",
+                freshness=now,
+            ),
+            _metric(
+                key="disabled_users",
+                label="Disabled accounts",
+                value=disabled_users,
+                calculation="Count of users with status = disabled.",
+                data_source="postgresql.users",
+                freshness=now,
+            ),
+            _metric(
+                key="open_abuse_reports",
+                label="Open abuse reports",
+                value=open_reports,
+                calculation="Count of abuse_reports with status = open.",
+                data_source="postgresql.abuse_reports",
+                freshness=now,
+            ),
+            _metric(
+                key="pending_outbox_events",
+                label="Pending outbox events",
+                value=pending_outbox,
+                calculation="Count of outbox_events awaiting delivery to analytics.",
+                data_source="postgresql.outbox_events",
+                freshness=now,
+            ),
+            _metric(
+                key="failed_outbox_events",
+                label="Failed outbox events",
+                value=failed_outbox,
+                calculation="Count of outbox_events with status = failed.",
+                data_source="postgresql.outbox_events",
+                freshness=now,
+            ),
+        ],
+        "integrations": {
+            "email": settings.email_provider,
+            "youtube": "enabled" if settings.youtube_integration_enabled else "unconfigured",
+            "tiktok": "enabled" if settings.tiktok_integration_enabled else "unconfigured",
+            "instagram": "enabled" if settings.instagram_integration_enabled else "unconfigured",
+            "fabric_export": "enabled" if settings.fabric_export_enabled else "disabled",
+        },
+    }

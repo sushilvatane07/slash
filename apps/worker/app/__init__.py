@@ -1,0 +1,1 @@
+"""SLASH Celery worker package."""

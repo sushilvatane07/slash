@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slash-de"
+version = "0.1.0"
+description = "Portable SLASH Data Engineering Engine (Fabric Trial, local, S3/ADLS/GCS, Databricks)"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+spark = ["pyspark>=3.5.0"]
+parquet = ["pyarrow>=17.0.0", "duckdb>=1.1.0"]
+dev = ["pytest>=8.3.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

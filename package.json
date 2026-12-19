@@ -1,0 +1,20 @@
+{
+  "name": "slash-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/web",
+    "packages/shared-types"
+  ],
+  "scripts": {
+    "dev:web": "npm --workspace @slash/web run dev",
+    "build:web": "npm --workspace @slash/web run build",
+    "typecheck:web": "npm --workspace @slash/web run typecheck",
+    "lint:web": "npm --workspace @slash/web run lint",
+    "build": "npm run build:web"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  }
+}

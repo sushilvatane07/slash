@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slash.invalid/contracts/outbox-event/1.0.json",
+  "title": "SLASH Outbox Analytics Event Envelope",
+  "description": "Idempotent, PII-minimized operational event exported from PostgreSQL to Microsoft Fabric Bronze layer.",
+  "type": "object",
+  "required": [
+    "event_id",
+    "aggregate_type",
+    "aggregate_id",
+    "event_type",
+    "schema_version",
+    "occurred_at",
+    "payload"
+  ],
+  "properties": {
+    "event_id": { "type": "string", "format": "uuid" },
+    "aggregate_type": { "type": "string" },
+    "aggregate_id": { "type": "string", "format": "uuid" },
+    "event_type": { "type": "string" },
+    "schema_version": { "type": "string", "const": "1.0" },
+    "occurred_at": { "type": "string", "format": "date-time" },
+    "payload": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Must never include passwords, OAuth tokens, emails, or unnecessary PII."
+    }
+  },
+  "additionalProperties": false
+}
