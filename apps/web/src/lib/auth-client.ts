@@ -47,8 +47,9 @@ export async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
 ): Promise<ApiCallResult<T>> {
+  const baseUrl = typeof window !== "undefined" ? "/api/v1" : API_BASE_URL;
   try {
-    const res = await fetch(`${API_BASE_URL}${path}`, {
+    const res = await fetch(`${baseUrl}${path}`, {
       ...options,
       credentials: "include",
       headers: {

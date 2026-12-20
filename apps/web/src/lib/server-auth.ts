@@ -22,7 +22,7 @@ export async function getServerSessionUser(): Promise<UserSummary | null> {
         Cookie: `${SESSION_COOKIE_NAME}=${sessionCookie.value}`,
       },
       cache: "no-store",
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(10000),
     });
     if (!res.ok) {
       return null;

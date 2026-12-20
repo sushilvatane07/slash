@@ -11,7 +11,7 @@ export async function serverApiGet<T>(path: string): Promise<T | null> {
     const res = await fetch(`${API_BASE_URL}${path}`, {
       headers: { Cookie: `${SESSION_COOKIE_NAME}=${token}` },
       cache: "no-store",
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(10000),
     });
     if (!res.ok) return null;
     return (await res.json()) as T;

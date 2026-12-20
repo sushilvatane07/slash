@@ -27,7 +27,7 @@ export default async function AdminDashboardPage() {
       const res = await fetch(`${API_BASE_URL}/admin/dashboard`, {
         headers: { Cookie: `${cookieName}=${token}` },
         cache: "no-store",
-        signal: AbortSignal.timeout(3000),
+        signal: AbortSignal.timeout(10000),
       });
       if (res.ok) {
         const body = (await res.json()) as { metrics: DashboardMetricItem[] };
