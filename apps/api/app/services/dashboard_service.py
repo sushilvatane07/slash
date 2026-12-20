@@ -105,6 +105,86 @@ def _serialize_float(val: Decimal | None) -> float | None:
     return float(val) if val is not None else None
 
 
+def _compute_monthly_views_trend(
+    db: Session,
+    *,
+    data_mode: str,
+    submission_ids: list[UUID],
+) -> list[dict]:
+    """Compute monthly views series using ONLY the latest valid snapshot per submission per month."""
+    if not submission_ids:
+        return []
+    allowed_statuses = (
+        (MetricVerificationStatus.DEMO_ONLY.value,)
+        if data_mode == AnalyticsDataMode.DEMO.value
+        else (
+            MetricVerificationStatus.API_VERIFIED.value,
+            MetricVerificationStatus.ADMIN_VERIFIED.value,
+        )
+    )
+    rows = db.scalars(
+        select(VideoMetricSnapshot)
+        .where(
+            VideoMetricSnapshot.submission_id.in_(submission_ids),
+            VideoMetricSnapshot.metric_name == "views",
+            VideoMetricSnapshot.metric_value.is_not(None),
+            VideoMetricSnapshot.verification_status.in_(allowed_statuses),
+        )
+        .order_by(VideoMetricSnapshot.captured_at.desc())
+    ).all()
+
+    latest_by_month_sub: dict[tuple[str, UUID], VideoMetricSnapshot] = {}
+    for snap in rows:
+        month_key = snap.captured_at.strftime("%Y-%m")
+        key = (month_key, snap.submission_id)
+        if key not in latest_by_month_sub:
+            latest_by_month_sub[key] = snap
+
+    months: dict[str, list[Decimal]] = {}
+    for (month_key, _sub_id), snap in latest_by_month_sub.items():
+        if snap.metric_value is not None:
+            months.setdefault(month_key, []).append(Decimal(str(snap.metric_value)))
+
+    result: list[dict] = []
+    for month_key in sorted(months.keys())[-6:]:
+        dt = datetime.strptime(month_key, "%Y-%m")
+        result.append(
+            {
+                "month": month_key,
+                "label": dt.strftime("%b %Y"),
+                "views": float(sum(months[month_key], start=Decimal(0))),
+                "tracked_videos": len(months[month_key]),
+            }
+        )
+    return result
+
+
+def _compute_platform_breakdown(auth_rows: list[dict]) -> list[dict]:
+    buckets: dict[str, dict] = {}
+    for row in auth_rows:
+        p = row["platform"]
+        entry = buckets.setdefault(
+            p,
+            {
+                "platform": p,
+                "submissions": 0,
+                "eligible_submissions": 0,
+                "views": None,
+                "likes": None,
+                "comments": None,
+                "shares": None,
+            },
+        )
+        entry["submissions"] += 1
+        if row["authenticity_status"] == "eligible":
+            entry["eligible_submissions"] += 1
+        for k in ("views", "likes", "comments", "shares"):
+            val = row.get(f"latest_{k}")
+            if val is not None:
+                entry[k] = (entry[k] or 0.0) + float(val)
+    return sorted(buckets.values(), key=lambda x: -(x["views"] or 0.0))
+
+
 def _serialize_authenticity_rows(
     db: Session,
     *,
@@ -419,6 +499,13 @@ def get_agency_dashboard(db: Session, *, organization_ids: tuple[UUID, ...]) -> 
         data_mode=data_mode,
         organization_ids=None if is_demo_data else organization_ids,
     )
+    trend_sub_ids = [
+        UUID(r["submission_id"]) for r in auth_rows
+    ]
+    monthly_trend = _compute_monthly_views_trend(
+        db, data_mode=data_mode, submission_ids=trend_sub_ids
+    )
+    platform_breakdown = _compute_platform_breakdown(auth_rows)
     effective_views = (
         _serialize_float(gold_org.latest_views)
         if gold_org is not None and gold_org.latest_views is not None
@@ -435,6 +522,8 @@ def get_agency_dashboard(db: Session, *, organization_ids: tuple[UUID, ...]) -> 
         "organization_scoped": True,
         "data_mode": data_mode,
         "is_demo_data": is_demo_data,
+        "monthly_trend": monthly_trend,
+        "platform_breakdown": platform_breakdown,
         "verification_status": org_row.verification_status if org_row else "unsubmitted",
         "authenticity_summary": (
             {
@@ -703,6 +792,12 @@ def get_creator_dashboard(db: Session, *, creator_user_id: UUID) -> dict:
         data_mode=data_mode,
         creator_user_id=None if is_demo_data else creator_user_id,
     )
+    monthly_trend = _compute_monthly_views_trend(
+        db,
+        data_mode=data_mode,
+        submission_ids=[UUID(r["submission_id"]) for r in auth_rows],
+    )
+    platform_breakdown = _compute_platform_breakdown(auth_rows)
     effective_views = (
         _serialize_float(gold_creator.latest_views)
         if gold_creator is not None and gold_creator.latest_views is not None
@@ -721,6 +816,8 @@ def get_creator_dashboard(db: Session, *, creator_user_id: UUID) -> dict:
         "generated_at": now.isoformat(),
         "data_mode": data_mode,
         "is_demo_data": is_demo_data,
+        "monthly_trend": monthly_trend,
+        "platform_breakdown": platform_breakdown,
         "payments_notice": (
             "SLASH does not process payments or escrow in version 1. "
             "Amounts become eligible only after all 5 authenticity checks pass."
@@ -923,10 +1020,18 @@ def get_admin_dashboard(db: Session) -> dict:
     )
     gold_platform, data_mode, is_demo_data = _resolve_admin_gold(db)
     auth_rows = _serialize_authenticity_rows(db, data_mode=data_mode)
+    monthly_trend = _compute_monthly_views_trend(
+        db,
+        data_mode=data_mode,
+        submission_ids=[UUID(r["submission_id"]) for r in auth_rows],
+    )
+    platform_breakdown = _compute_platform_breakdown(auth_rows)
     return {
         "generated_at": now.isoformat(),
         "data_mode": data_mode,
         "is_demo_data": is_demo_data,
+        "monthly_trend": monthly_trend,
+        "platform_breakdown": platform_breakdown,
         "authenticity_summary": (
             {
                 "tracked_campaigns": gold_platform.tracked_campaigns,

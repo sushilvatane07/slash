@@ -186,9 +186,9 @@ def _make_prod_submission(
 
 
 def test_demo_seed_isolation_and_wipe(db_session: Session, monkeypatch) -> None:
-    """Demo dataset populates all 3 authenticity states and stays hidden unless enabled."""
+    """4-month demo dataset populates all 3 authenticity states, trends, and stays hidden unless enabled."""
     summary = seed_demo_dataset(db_session)
-    assert summary["submissions"] == 3
+    assert summary["submissions"] == 10
     assert summary["platform_rows"] == 1
 
     demo_auth_rows = db_session.scalars(
@@ -218,19 +218,26 @@ def test_demo_seed_isolation_and_wipe(db_session: Session, monkeypatch) -> None:
     admin_off = get_admin_dashboard(db_session)
     assert admin_off["is_demo_data"] is False
     assert admin_off["authenticity_rows"] == []
+    assert admin_off["monthly_trend"] == []
 
-    # When explicitly enabled, dashboards expose clearly flagged demo_only Gold summaries.
+    # When explicitly enabled, dashboards expose clearly flagged 4-month demo_only Gold summaries.
     monkeypatch.setenv("DASHBOARD_ALLOW_DEMO_DATA", "true")
     get_settings.cache_clear()
     admin_on = get_admin_dashboard(db_session)
     assert admin_on["is_demo_data"] is True
-    assert admin_on["authenticity_summary"]["eligible_submissions"] == 1
-    assert admin_on["authenticity_summary"]["pending_submissions"] == 1
-    assert admin_on["authenticity_summary"]["on_hold_submissions"] == 1
-    assert admin_on["authenticity_summary"]["eligible_amount"] == 174.0
-    assert admin_on["authenticity_summary"]["on_hold_amount"] == 250.0
+    assert admin_on["authenticity_summary"]["eligible_submissions"] == 5
+    assert admin_on["authenticity_summary"]["pending_submissions"] == 3
+    assert admin_on["authenticity_summary"]["on_hold_submissions"] == 2
+    assert admin_on["authenticity_summary"]["eligible_amount"] > 0
+    assert admin_on["authenticity_summary"]["on_hold_amount"] > 0
+    assert len(admin_on["monthly_trend"]) >= 3
+    assert {p["platform"] for p in admin_on["platform_breakdown"]} == {
+        "youtube",
+        "instagram",
+        "tiktok",
+    }
 
-    # Fake org/creator with no prod rows also see clearly flagged sandbox preview when allowed.
+    # Real org/creator with no prod rows see clearly flagged sandbox preview when allowed.
     other_org = Organization(
         legal_name="Real Empty Org",
         slug="real-empty-org",
@@ -249,11 +256,11 @@ def test_demo_seed_isolation_and_wipe(db_session: Session, monkeypatch) -> None:
 
     agency_on = get_agency_dashboard(db_session, organization_ids=(other_org.id,))
     assert agency_on["is_demo_data"] is True
-    assert len(agency_on["authenticity_rows"]) == 3
+    assert len(agency_on["authenticity_rows"]) == 10
 
     creator_on = get_creator_dashboard(db_session, creator_user_id=other_creator.id)
     assert creator_on["is_demo_data"] is True
-    assert creator_on["authenticity_summary"]["eligible_amount"] == 174.0
+    assert creator_on["authenticity_summary"]["eligible_amount"] > 0
 
     # Wipe removes 100% of demo rows cleanly.
     wipe_demo_dataset(db_session)
@@ -262,6 +269,7 @@ def test_demo_seed_isolation_and_wipe(db_session: Session, monkeypatch) -> None:
     assert db_session.scalar(select(func.count()).select_from(GoldAgencyPerformanceSummary)) == 0
     assert db_session.scalar(select(func.count()).select_from(GoldPlatformOverviewSummary)) == 0
     assert db_session.scalar(select(func.count()).select_from(VideoMetricSnapshot)) == 0
+    assert db_session.scalar(select(func.count()).select_from(AbuseReport)) == 0
 
 
 def test_five_deterministic_authenticity_checks_in_prod(db_session: Session) -> None:

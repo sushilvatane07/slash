@@ -1,13 +1,23 @@
 import Link from "next/link";
 import { ArrowRight, BarChart3, CheckSquare, Plus, Users } from "lucide-react";
 import {
-  AuthenticityPanel,
+  AuthenticityTable,
+  BalanceGateStrip,
+  DemoDataBanner,
   type AuthenticityRowPayload,
   type AuthenticitySummaryPayload,
 } from "@/components/dashboard/AuthenticityPanel";
+import {
+  PlatformBreakdownCard,
+  type PlatformBreakdownItem,
+} from "@/components/dashboard/PlatformBreakdownCard";
+import {
+  ViewsTrendChart,
+  type MonthlyTrendPoint,
+} from "@/components/dashboard/ViewsTrendChart";
 import { WorkspaceShell } from "@/components/layout/WorkspaceShell";
 import { AGENCY_NAV } from "@/components/layout/workspace-nav";
-import { EmptyState, ErrorState, MetricCard } from "@/components/ui/DataStates";
+import { EmptyState, ErrorState } from "@/components/ui/DataStates";
 import { StatusIndicator } from "@/components/ui/StatusIndicator";
 import { serverApiGet } from "@/lib/server-api";
 import { requireServerUser } from "@/lib/server-auth";
@@ -25,6 +35,8 @@ interface DashboardMetricItem {
 interface AgencyDashboardPayload {
   generated_at: string;
   is_demo_data?: boolean;
+  monthly_trend?: MonthlyTrendPoint[];
+  platform_breakdown?: PlatformBreakdownItem[];
   authenticity_summary?: AuthenticitySummaryPayload | null;
   authenticity_rows?: AuthenticityRowPayload[];
   verification_status: string;
@@ -55,9 +67,33 @@ interface AgencyDashboardPayload {
   }>;
 }
 
+function fmtNum(val: number | null | undefined): string {
+  if (val === null || val === undefined) return "No data";
+  return Math.round(val).toLocaleString("en-US");
+}
+
+function fmtMoney(val: number | null | undefined, currency = "USD"): string {
+  if (val === null || val === undefined) return "Pending";
+  return new Intl.NumberFormat("en-US", { style: "currency", currency }).format(val);
+}
+
 export default async function AgencyDashboardPage() {
   await requireServerUser(["agency"]);
   const data = await serverApiGet<AgencyDashboardPayload>("/agency/dashboard");
+
+  const byKey = new Map((data?.metrics ?? []).map((m) => [m.key, m]));
+  const summary = data?.authenticity_summary ?? null;
+  const currency = summary?.currency ?? "USD";
+
+  const secondaryKeys = [
+    "draft_campaigns",
+    "total_applications",
+    "accepted_creators",
+    "total_submissions",
+    "approved_submissions",
+    "avg_views_per_video",
+    "submission_approval_rate_pct",
+  ];
 
   return (
     <WorkspaceShell
@@ -73,18 +109,19 @@ export default async function AgencyDashboardPage() {
         />
       ) : (
         <div className="space-y-6">
-          {/* Verification status banner */}
+          {data.is_demo_data ? <DemoDataBanner /> : null}
+
           {data.verification_status !== "verified" ? (
             <div
               role="status"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-warning/40 bg-warning-subtle p-4 text-sm text-ink"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-warning/40 bg-warning-subtle px-4 py-3 text-sm text-ink"
             >
               <div>
                 <p className="font-semibold">
-                  Organization verification status: {data.verification_status}
+                  Organization verification: {data.verification_status}
                 </p>
                 <p className="mt-0.5 text-xs text-muted">
-                  You can create and save draft campaigns now. Publishing campaigns and accepting creators require completed organization verification.
+                  You can save draft campaigns now. Publishing campaigns and accepting creators require completed verification.
                 </p>
               </div>
               <Link href="/agency/organization" className="text-xs font-medium text-accent hover:underline">
@@ -93,10 +130,10 @@ export default async function AgencyDashboardPage() {
             </div>
           ) : null}
 
-          {/* Quick Actions */}
+          {/* Quick Actions Bar */}
           <section
             aria-label="Quick actions"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-border bg-surface p-4"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-border bg-surface px-4 py-3"
           >
             <StatusIndicator
               label={`Agency: ${data.verification_status}`}
@@ -134,32 +171,63 @@ export default async function AgencyDashboardPage() {
             </div>
           </section>
 
-          {/* KPI Strip */}
-          <section aria-labelledby="agency-kpis" className="space-y-3">
-            <h2 id="agency-kpis" className="text-sm font-semibold text-ink">
-              Operations and performance summary
-            </h2>
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              {data.metrics.map((m) => (
-                <MetricCard
-                  key={m.key}
-                  label={m.label}
-                  value={m.value !== null && m.key.endsWith("_pct") ? `${m.value}%` : m.value}
-                  source={m.data_source}
-                  freshness={m.freshness.slice(0, 19).replace("T", " ") + " UTC"}
-                  unavailableReason={m.unavailable_reason ?? "Data unavailable"}
-                />
-              ))}
+          {/* 4 Scannable Headline Cards */}
+          <section aria-label="Agency overview" className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-card border border-border bg-surface p-5">
+              <p className="text-xs font-medium text-muted">Active campaigns</p>
+              <p className="mt-2 text-2xl font-semibold text-ink tabular-nums">
+                {fmtNum(byKey.get("active_campaigns")?.value)}
+              </p>
+              <p className="mt-1 text-xs text-muted tabular-nums">
+                {fmtNum(byKey.get("draft_campaigns")?.value)} draft campaign(s)
+              </p>
+            </div>
+            <div className="rounded-card border border-border bg-surface p-5">
+              <p className="text-xs font-medium text-muted">Total views</p>
+              <p className="mt-2 text-2xl font-semibold text-ink tabular-nums">
+                {fmtNum(summary?.latest_views ?? byKey.get("approved_video_views")?.value)}
+              </p>
+              <p className="mt-1 text-xs text-muted tabular-nums">
+                Engagement rate:{" "}
+                {summary?.engagement_rate_pct !== null && summary?.engagement_rate_pct !== undefined
+                  ? `${summary.engagement_rate_pct.toFixed(2)}%`
+                  : "No data"}
+              </p>
+            </div>
+            <div className="rounded-card border border-border bg-surface p-5">
+              <p className="text-xs font-medium text-muted">Verified eligible payout</p>
+              <p className="mt-2 text-2xl font-semibold text-ink tabular-nums">
+                {fmtMoney(summary?.eligible_amount, currency)}
+              </p>
+              <p className="mt-1 text-xs text-muted tabular-nums">
+                {summary ? `${summary.on_hold_submissions} held for review` : "No snapshots yet"}
+              </p>
+            </div>
+            <div className="rounded-card border border-border bg-surface p-5">
+              <p className="text-xs font-medium text-muted">Needs review</p>
+              <p className="mt-2 text-2xl font-semibold text-ink tabular-nums">
+                {fmtNum(
+                  (byKey.get("pending_applications")?.value ?? 0) +
+                    (byKey.get("submissions_awaiting_review")?.value ?? 0),
+                )}
+              </p>
+              <p className="mt-1 text-xs text-muted tabular-nums">
+                {fmtNum(byKey.get("pending_applications")?.value)} apps /{" "}
+                {fmtNum(byKey.get("submissions_awaiting_review")?.value)} videos
+              </p>
             </div>
           </section>
 
-          <AuthenticityPanel
-            isDemoData={data.is_demo_data}
-            summary={data.authenticity_summary}
-            rows={data.authenticity_rows}
-          />
+          {/* 4-Month Trend + Platform Mix */}
+          <section className="grid gap-4 lg:grid-cols-2">
+            <ViewsTrendChart points={data.monthly_trend} isDemoData={data.is_demo_data} />
+            <PlatformBreakdownCard items={data.platform_breakdown} />
+          </section>
 
-          {/* Needs Your Attention Queues */}
+          {/* Authenticity Gate Balance Breakdown */}
+          {summary ? <BalanceGateStrip summary={summary} /> : null}
+
+          {/* Action Queues */}
           <section className="grid gap-4 lg:grid-cols-2">
             <div className="space-y-3 rounded-card border border-border bg-surface p-4">
               <div className="flex items-center justify-between gap-2">
@@ -234,6 +302,9 @@ export default async function AgencyDashboardPage() {
             </div>
           </section>
 
+          {/* 5-Check Submission Authenticity Table */}
+          <AuthenticityTable rows={data.authenticity_rows} title="Creator submission authenticity checks" />
+
           {/* Campaign Overview Table */}
           <section aria-labelledby="campaign-overview" className="space-y-3">
             <div className="flex items-center justify-between gap-2">
@@ -298,7 +369,7 @@ export default async function AgencyDashboardPage() {
                           {c.approved_submissions}
                         </td>
                         <td data-label="Current views" className="border-b border-border px-4 py-3 tabular-nums text-muted">
-                          {c.current_views !== null ? c.current_views : "Unavailable"}
+                          {c.current_views !== null ? fmtNum(c.current_views) : "No data"}
                         </td>
                       </tr>
                     ))}
@@ -306,6 +377,28 @@ export default async function AgencyDashboardPage() {
                 </table>
               </div>
             )}
+          </section>
+
+          {/* Compact Secondary Stats */}
+          <section aria-label="Additional agency metrics" className="rounded-card border border-border bg-surface p-4">
+            <dl className="grid grid-cols-2 gap-4 sm:grid-cols-4 lg:grid-cols-7">
+              {secondaryKeys.map((key) => {
+                const m = byKey.get(key);
+                if (!m) return null;
+                const display =
+                  m.value === null
+                    ? "N/A"
+                    : m.key.endsWith("_pct")
+                      ? `${m.value}%`
+                      : fmtNum(m.value);
+                return (
+                  <div key={key}>
+                    <dt className="text-xs text-muted">{m.label}</dt>
+                    <dd className="mt-0.5 text-base font-semibold text-ink tabular-nums">{display}</dd>
+                  </div>
+                );
+              })}
+            </dl>
           </section>
         </div>
       )}
