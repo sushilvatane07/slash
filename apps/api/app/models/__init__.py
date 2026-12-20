@@ -1,4 +1,11 @@
-from app.models.analytics import GrowthIndexSnapshot, VideoMetricSnapshot
+from app.models.analytics import (
+    GoldAgencyPerformanceSummary,
+    GoldCreatorEarningsSummary,
+    GoldPlatformOverviewSummary,
+    GoldSubmissionAuthenticity,
+    GrowthIndexSnapshot,
+    VideoMetricSnapshot,
+)
 from app.models.campaigns import Campaign, CampaignApplication, CampaignMember
 from app.models.identity import (
     ApiConnection,
@@ -23,6 +30,10 @@ __all__ = [
     "CampaignMember",
     "CreatorProfile",
     "DataRequest",
+    "GoldAgencyPerformanceSummary",
+    "GoldCreatorEarningsSummary",
+    "GoldPlatformOverviewSummary",
+    "GoldSubmissionAuthenticity",
     "GrowthIndexSnapshot",
     "Notification",
     "Organization",

@@ -1,5 +1,10 @@
 import Link from "next/link";
 import { ArrowRight, BarChart3, CheckSquare, Plus, Users } from "lucide-react";
+import {
+  AuthenticityPanel,
+  type AuthenticityRowPayload,
+  type AuthenticitySummaryPayload,
+} from "@/components/dashboard/AuthenticityPanel";
 import { WorkspaceShell } from "@/components/layout/WorkspaceShell";
 import { AGENCY_NAV } from "@/components/layout/workspace-nav";
 import { EmptyState, ErrorState, MetricCard } from "@/components/ui/DataStates";
@@ -19,6 +24,9 @@ interface DashboardMetricItem {
 
 interface AgencyDashboardPayload {
   generated_at: string;
+  is_demo_data?: boolean;
+  authenticity_summary?: AuthenticitySummaryPayload | null;
+  authenticity_rows?: AuthenticityRowPayload[];
   verification_status: string;
   metrics: DashboardMetricItem[];
   pending_applications_queue: Array<{
@@ -144,6 +152,12 @@ export default async function AgencyDashboardPage() {
               ))}
             </div>
           </section>
+
+          <AuthenticityPanel
+            isDemoData={data.is_demo_data}
+            summary={data.authenticity_summary}
+            rows={data.authenticity_rows}
+          />
 
           {/* Needs Your Attention Queues */}
           <section className="grid gap-4 lg:grid-cols-2">

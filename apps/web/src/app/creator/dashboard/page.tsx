@@ -1,5 +1,10 @@
 import Link from "next/link";
 import { ArrowRight, ExternalLink, FileVideo, Search, Share2 } from "lucide-react";
+import {
+  AuthenticityPanel,
+  type AuthenticityRowPayload,
+  type AuthenticitySummaryPayload,
+} from "@/components/dashboard/AuthenticityPanel";
 import { WorkspaceShell } from "@/components/layout/WorkspaceShell";
 import { CREATOR_NAV } from "@/components/layout/workspace-nav";
 import { EmptyState, ErrorState, MetricCard } from "@/components/ui/DataStates";
@@ -19,6 +24,9 @@ interface DashboardMetricItem {
 
 interface CreatorDashboardPayload {
   generated_at: string;
+  is_demo_data?: boolean;
+  authenticity_summary?: AuthenticitySummaryPayload | null;
+  authenticity_rows?: AuthenticityRowPayload[];
   payments_notice: string;
   metrics: DashboardMetricItem[];
   action_required_revisions: Array<{
@@ -115,6 +123,12 @@ export default async function CreatorDashboardPage() {
               ))}
             </div>
           </section>
+
+          <AuthenticityPanel
+            isDemoData={data.is_demo_data}
+            summary={data.authenticity_summary}
+            rows={data.authenticity_rows}
+          />
 
           {/* Action Queue: Revisions Requested */}
           {data.action_required_revisions.length > 0 ? (

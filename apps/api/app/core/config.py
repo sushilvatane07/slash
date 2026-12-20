@@ -96,6 +96,7 @@ class Settings(BaseSettings):
 
     # Microsoft Fabric analytics export
     fabric_export_enabled: bool = False
+    dashboard_allow_demo_data: bool = False
     fabric_tenant_id: str = ""
     fabric_client_id: str = ""
     fabric_client_secret: str = ""

@@ -6,11 +6,18 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.models.analytics import VideoMetricSnapshot
+from app.models.analytics import (
+    GoldAgencyPerformanceSummary,
+    GoldCreatorEarningsSummary,
+    GoldPlatformOverviewSummary,
+    GoldSubmissionAuthenticity,
+    VideoMetricSnapshot,
+)
 from app.models.campaigns import Campaign, CampaignApplication, CampaignMember
 from app.models.enums import (
     AbuseReportStatus,
     AgencyVerificationStatus,
+    AnalyticsDataMode,
     ApplicationStatus,
     CampaignMemberStatus,
     CampaignStatus,
@@ -92,6 +99,137 @@ def _latest_approved_views(
     )
     freshest = max(s.captured_at for s in latest_per_sub.values())
     return float(total), len(latest_per_sub), freshest
+
+
+def _serialize_float(val: Decimal | None) -> float | None:
+    return float(val) if val is not None else None
+
+
+def _serialize_authenticity_rows(
+    db: Session,
+    *,
+    data_mode: str,
+    creator_user_id: UUID | None = None,
+    organization_ids: tuple[UUID, ...] | None = None,
+    limit: int = 20,
+) -> list[dict]:
+    query = (
+        select(GoldSubmissionAuthenticity, Campaign.title)
+        .join(Campaign, Campaign.id == GoldSubmissionAuthenticity.campaign_id)
+        .where(GoldSubmissionAuthenticity.data_mode == data_mode)
+    )
+    if creator_user_id is not None:
+        query = query.where(GoldSubmissionAuthenticity.creator_user_id == creator_user_id)
+    if organization_ids is not None:
+        query = query.where(GoldSubmissionAuthenticity.organization_id.in_(organization_ids))
+    rows = db.execute(
+        query.order_by(GoldSubmissionAuthenticity.calculated_at.desc()).limit(limit)
+    ).all()
+    return [
+        {
+            "submission_id": str(rec.submission_id),
+            "campaign_title": title,
+            "platform": rec.platform,
+            "data_mode": rec.data_mode,
+            "authenticity_status": rec.authenticity_status,
+            "checks": {
+                "submission_approved": rec.check_submission_approved,
+                "ownership_verified": rec.check_ownership_verified,
+                "trusted_metric_source": rec.check_trusted_metric_source,
+                "account_and_campaign_clean": rec.check_account_and_campaign_clean,
+                "anomaly_clear": rec.check_anomaly_clear,
+            },
+            "hold_reasons": rec.hold_reasons or [],
+            "latest_views": _serialize_float(rec.latest_views),
+            "latest_likes": _serialize_float(rec.latest_likes),
+            "latest_comments": _serialize_float(rec.latest_comments),
+            "latest_shares": _serialize_float(rec.latest_shares),
+            "engagement_rate_pct": _serialize_float(rec.engagement_rate_pct),
+            "views_growth_pct": _serialize_float(rec.views_growth_pct),
+            "currency": rec.currency,
+            "gross_estimated_amount": _serialize_float(rec.gross_estimated_amount),
+            "eligible_amount": _serialize_float(rec.eligible_amount),
+            "verification_source": rec.verification_source,
+            "snapshot_freshness_at": (
+                rec.snapshot_freshness_at.isoformat() if rec.snapshot_freshness_at else None
+            ),
+        }
+        for rec, title in rows
+    ]
+
+
+def _resolve_admin_gold(db: Session) -> tuple[GoldPlatformOverviewSummary | None, str, bool]:
+    settings = get_settings()
+    prod = db.scalar(
+        select(GoldPlatformOverviewSummary).where(
+            GoldPlatformOverviewSummary.data_mode == AnalyticsDataMode.PROD.value
+        )
+    )
+    if prod is not None and prod.tracked_submissions > 0:
+        return prod, AnalyticsDataMode.PROD.value, False
+    if settings.dashboard_allow_demo_data:
+        demo = db.scalar(
+            select(GoldPlatformOverviewSummary).where(
+                GoldPlatformOverviewSummary.data_mode == AnalyticsDataMode.DEMO.value
+            )
+        )
+        if demo is not None and demo.tracked_submissions > 0:
+            return demo, AnalyticsDataMode.DEMO.value, True
+    return prod, AnalyticsDataMode.PROD.value, False
+
+
+def _resolve_agency_gold(
+    db: Session,
+    *,
+    organization_ids: tuple[UUID, ...],
+) -> tuple[list[GoldAgencyPerformanceSummary], str, bool]:
+    settings = get_settings()
+    prod_rows = list(
+        db.scalars(
+            select(GoldAgencyPerformanceSummary).where(
+                GoldAgencyPerformanceSummary.organization_id.in_(organization_ids),
+                GoldAgencyPerformanceSummary.data_mode == AnalyticsDataMode.PROD.value,
+            )
+        ).all()
+    )
+    if prod_rows:
+        return prod_rows, AnalyticsDataMode.PROD.value, False
+    if settings.dashboard_allow_demo_data:
+        demo_rows = list(
+            db.scalars(
+                select(GoldAgencyPerformanceSummary).where(
+                    GoldAgencyPerformanceSummary.data_mode == AnalyticsDataMode.DEMO.value
+                )
+            ).all()
+        )
+        if demo_rows:
+            return demo_rows, AnalyticsDataMode.DEMO.value, True
+    return [], AnalyticsDataMode.PROD.value, False
+
+
+def _resolve_creator_gold(
+    db: Session,
+    *,
+    creator_user_id: UUID,
+) -> tuple[GoldCreatorEarningsSummary | None, str, bool]:
+    settings = get_settings()
+    prod = db.scalar(
+        select(GoldCreatorEarningsSummary).where(
+            GoldCreatorEarningsSummary.creator_user_id == creator_user_id,
+            GoldCreatorEarningsSummary.data_mode == AnalyticsDataMode.PROD.value,
+        )
+    )
+    if prod is not None:
+        return prod, AnalyticsDataMode.PROD.value, False
+    if settings.dashboard_allow_demo_data:
+        demo = db.scalar(
+            select(GoldCreatorEarningsSummary)
+            .where(GoldCreatorEarningsSummary.data_mode == AnalyticsDataMode.DEMO.value)
+            .order_by(GoldCreatorEarningsSummary.eligible_submissions.desc())
+        )
+        if demo is not None:
+            return demo, AnalyticsDataMode.DEMO.value, True
+    return None, AnalyticsDataMode.PROD.value, False
 
 
 def get_agency_dashboard(db: Session, *, organization_ids: tuple[UUID, ...]) -> dict:
@@ -271,10 +409,53 @@ def get_agency_dashboard(db: Session, *, organization_ids: tuple[UUID, ...]) -> 
             }
         )
 
+    gold_rows, data_mode, is_demo_data = _resolve_agency_gold(
+        db, organization_ids=organization_ids
+    )
+    gold_org = gold_rows[0] if gold_rows else None
+    gold_source = "Demo sandbox Gold summary (demo_only)" if is_demo_data else "Gold analytics summary"
+    auth_rows = _serialize_authenticity_rows(
+        db,
+        data_mode=data_mode,
+        organization_ids=None if is_demo_data else organization_ids,
+    )
+    effective_views = (
+        _serialize_float(gold_org.latest_views)
+        if gold_org is not None and gold_org.latest_views is not None
+        else latest_views
+    )
+    effective_freshness = (
+        gold_org.snapshot_freshness_at
+        if gold_org is not None and gold_org.snapshot_freshness_at is not None
+        else views_freshness
+    )
+
     return {
         "generated_at": now.isoformat(),
         "organization_scoped": True,
+        "data_mode": data_mode,
+        "is_demo_data": is_demo_data,
         "verification_status": org_row.verification_status if org_row else "unsubmitted",
+        "authenticity_summary": (
+            {
+                "eligible_submissions": gold_org.eligible_submissions,
+                "pending_submissions": gold_org.pending_submissions,
+                "on_hold_submissions": gold_org.on_hold_submissions,
+                "latest_views": _serialize_float(gold_org.latest_views),
+                "latest_likes": _serialize_float(gold_org.latest_likes),
+                "latest_comments": _serialize_float(gold_org.latest_comments),
+                "latest_shares": _serialize_float(gold_org.latest_shares),
+                "engagement_rate_pct": _serialize_float(gold_org.engagement_rate_pct),
+                "currency": gold_org.currency,
+                "estimated_amount": _serialize_float(gold_org.estimated_amount),
+                "on_hold_amount": _serialize_float(gold_org.on_hold_amount),
+                "eligible_amount": _serialize_float(gold_org.eligible_amount),
+                "calculated_at": gold_org.calculated_at.isoformat(),
+            }
+            if gold_org is not None
+            else None
+        ),
+        "authenticity_rows": auth_rows,
         "metrics": [
             _metric(
                 key="active_campaigns",
@@ -343,12 +524,12 @@ def get_agency_dashboard(db: Session, *, organization_ids: tuple[UUID, ...]) -> 
             _metric(
                 key="approved_video_views",
                 label="Total current views",
-                value=latest_views,
-                calculation="Sum of latest valid api_verified or admin_verified views snapshot per approved video.",
-                data_source="Verified API snapshots",
-                freshness=views_freshness or now,
+                value=effective_views,
+                calculation="Sum of latest valid views snapshot per submission from Gold analytics.",
+                data_source=gold_source if gold_org is not None else "Verified API snapshots",
+                freshness=effective_freshness or now,
                 unavailable_reason=None
-                if latest_views is not None
+                if effective_views is not None
                 else "No verified social API metric snapshots recorded yet.",
             ),
             _metric(
@@ -513,34 +694,80 @@ def get_creator_dashboard(db: Session, *, creator_user_id: UUID) -> dict:
         .limit(5)
     ).all()
 
+    gold_creator, data_mode, is_demo_data = _resolve_creator_gold(
+        db, creator_user_id=creator_user_id
+    )
+    gold_source = "Demo sandbox Gold summary (demo_only)" if is_demo_data else "Gold analytics summary"
+    auth_rows = _serialize_authenticity_rows(
+        db,
+        data_mode=data_mode,
+        creator_user_id=None if is_demo_data else creator_user_id,
+    )
+    effective_views = (
+        _serialize_float(gold_creator.latest_views)
+        if gold_creator is not None and gold_creator.latest_views is not None
+        else latest_views
+    )
+    effective_eligible = (
+        _serialize_float(gold_creator.eligible_amount) if gold_creator is not None else None
+    )
+    effective_freshness = (
+        gold_creator.snapshot_freshness_at
+        if gold_creator is not None and gold_creator.snapshot_freshness_at is not None
+        else views_freshness
+    )
+
     return {
         "generated_at": now.isoformat(),
+        "data_mode": data_mode,
+        "is_demo_data": is_demo_data,
         "payments_notice": (
             "SLASH does not process payments or escrow in version 1. "
-            "Estimated view-based value requires verified API view snapshots and an explicit campaign CPM rate."
+            "Amounts become eligible only after all 5 authenticity checks pass."
         ),
+        "authenticity_summary": (
+            {
+                "eligible_submissions": gold_creator.eligible_submissions,
+                "pending_submissions": gold_creator.pending_submissions,
+                "on_hold_submissions": gold_creator.on_hold_submissions,
+                "latest_views": _serialize_float(gold_creator.latest_views),
+                "latest_likes": _serialize_float(gold_creator.latest_likes),
+                "latest_comments": _serialize_float(gold_creator.latest_comments),
+                "latest_shares": _serialize_float(gold_creator.latest_shares),
+                "currency": gold_creator.currency,
+                "estimated_amount": _serialize_float(gold_creator.estimated_amount),
+                "on_hold_amount": _serialize_float(gold_creator.on_hold_amount),
+                "eligible_amount": _serialize_float(gold_creator.eligible_amount),
+                "calculated_at": gold_creator.calculated_at.isoformat(),
+            }
+            if gold_creator is not None
+            else None
+        ),
+        "authenticity_rows": auth_rows,
         "metrics": [
             _metric(
                 key="approved_video_views",
                 label="Total current views",
-                value=latest_views,
-                calculation="Sum of latest valid api_verified or admin_verified views snapshot per approved video.",
-                data_source="Verified API snapshots",
-                freshness=views_freshness or now,
+                value=effective_views,
+                calculation="Sum of latest valid views snapshot per submission from Gold analytics.",
+                data_source=gold_source if gold_creator is not None else "Verified API snapshots",
+                freshness=effective_freshness or now,
                 unavailable_reason=None
-                if latest_views is not None
+                if effective_views is not None
                 else "No authorized social API metrics available yet.",
             ),
             _metric(
                 key="estimated_view_earnings",
-                label="Estimated earnings (views)",
-                value=None,
-                calculation="Calculated as (verified_views / 1000) * campaign_cpm_rate when configured.",
-                data_source="Campaign terms and API snapshots",
-                freshness=views_freshness or now,
-                unavailable_reason=(
-                    "Requires verified view snapshots and a campaign CPM rate. "
-                    "Payments are handled outside SLASH in version 1."
+                label="Eligible balance (verified)",
+                value=effective_eligible,
+                calculation="Sum of campaign payouts for submissions passing ALL 5 authenticity checks.",
+                data_source=gold_source if gold_creator is not None else "Campaign terms and API snapshots",
+                freshness=effective_freshness or now,
+                unavailable_reason=None
+                if effective_eligible is not None
+                else (
+                    "Requires all 5 authenticity checks to pass (approved, verified owner, "
+                    "trusted metrics, clean account, anomaly clear). Payments occur outside SLASH v1."
                 ),
             ),
             _metric(
@@ -694,8 +921,33 @@ def get_admin_dashboard(db: Session) -> dict:
         )
         or 0
     )
+    gold_platform, data_mode, is_demo_data = _resolve_admin_gold(db)
+    auth_rows = _serialize_authenticity_rows(db, data_mode=data_mode)
     return {
         "generated_at": now.isoformat(),
+        "data_mode": data_mode,
+        "is_demo_data": is_demo_data,
+        "authenticity_summary": (
+            {
+                "tracked_campaigns": gold_platform.tracked_campaigns,
+                "tracked_submissions": gold_platform.tracked_submissions,
+                "eligible_submissions": gold_platform.eligible_submissions,
+                "pending_submissions": gold_platform.pending_submissions,
+                "on_hold_submissions": gold_platform.on_hold_submissions,
+                "latest_views": _serialize_float(gold_platform.latest_views),
+                "latest_likes": _serialize_float(gold_platform.latest_likes),
+                "latest_comments": _serialize_float(gold_platform.latest_comments),
+                "latest_shares": _serialize_float(gold_platform.latest_shares),
+                "currency": gold_platform.currency,
+                "estimated_amount": _serialize_float(gold_platform.estimated_amount),
+                "on_hold_amount": _serialize_float(gold_platform.on_hold_amount),
+                "eligible_amount": _serialize_float(gold_platform.eligible_amount),
+                "calculated_at": gold_platform.calculated_at.isoformat(),
+            }
+            if gold_platform is not None
+            else None
+        ),
+        "authenticity_rows": auth_rows,
         "metrics": [
             _metric(
                 key="agency_verification_queue",

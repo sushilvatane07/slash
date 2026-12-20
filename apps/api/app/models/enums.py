@@ -127,3 +127,14 @@ class DataRequestStatus(StrEnum):
     IN_PROGRESS = "in_progress"
     COMPLETED = "completed"
     REJECTED = "rejected"
+
+
+class AnalyticsDataMode(StrEnum):
+    PROD = "prod"
+    DEMO = "demo"
+
+
+class AuthenticityStatus(StrEnum):
+    ELIGIBLE = "eligible"
+    PENDING_VERIFICATION = "pending_verification"
+    ON_HOLD = "on_hold"
